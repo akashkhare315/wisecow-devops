@@ -1,0 +1,49 @@
+name: CI-CD
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # image names must be lowercase
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}" >> $GITHUB_ENV
+
+      - name: Login to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Build and push image
+        run: |
+          docker build -t $IMAGE .
+          docker push $IMAGE
+
+      # test cluster inside the runner
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: wisecow
+
+      - name: Setup Traefik and TLS
+        run: bash scripts/setup-tls.sh
+
+      - name: Deploy
+        run: |
+          kind load docker-image $IMAGE --name wisecow
+          sed -i "s|image: wisecow:local.*|image: $IMAGE|" k8s/deployment.yaml
+          kubectl apply -f k8s/
+          kubectl rollout status deployment/wisecow --timeout=180s
+
+      - name: Test HTTPS
+        run: |
+          kubectl -n traefik port-forward svc/traefik 8443:443 &
+          sleep 10
+          curl -f --retry 5 --retry-all-errors --cacert tls.crt --resolve wisecow.local:8443:127.0.0.1 https://wisecow.local:8443
